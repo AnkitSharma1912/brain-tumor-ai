@@ -44,7 +44,7 @@ class ProgressionCNN3D(nn.Module):
             x.register_hook(self.activations_hook)
         self.activations = x
         x = self.pool2(x)
-        x = x.view(x.size(0), -1)
+        x = x.reshape(x.size(0), -1)
         x = F.relu(self.fc1(x))
         x = self.fc2(x)
         return x
@@ -300,6 +300,7 @@ if st.button("🚀 Run Longitudinal Prognosis AI", type="primary"):
                 ax_traj.set_xlabel("Time Post-Radiotherapy (Months)")
                 ax_traj.set_ylabel("3D Tumor Volume (Voxels)")
                 ax_traj.grid(True, linestyle="--", alpha=0.4)
+                fig_traj.tight_layout()
                 st.pyplot(fig_traj)
 
     # 11. Causal AI Counterfactual & Treatment-Effect Analysis
@@ -333,7 +334,8 @@ if st.button("🚀 Run Longitudinal Prognosis AI", type="primary"):
         )
 
         if len(uploaded_followups) > 1:
-            fig_causal, ax_c = plt.subplots(figsize=(8, 3.0))
+            # Visual Fix 1: Legend moved cleanly below x-axis + extra y-headroom to prevent curve overlap
+            fig_causal, ax_c = plt.subplots(figsize=(8, 4.0))
             ax_c.plot(
                 traj_df["Months (Δt)"],
                 traj_df["Counterfactual Untreated (Voxels)"],
@@ -363,8 +365,16 @@ if st.button("🚀 Run Longitudinal Prognosis AI", type="primary"):
             ax_c.set_title("Causal AI Counterfactual Analysis: Factual vs. Untreated Tumor Kinetics")
             ax_c.set_xlabel("Time Post-Radiotherapy (Months)")
             ax_c.set_ylabel("3D Tumor Volume (Voxels)")
-            ax_c.legend(loc="upper left", fontsize=8.5)
+            ax_c.margins(y=0.12)
             ax_c.grid(True, linestyle="--", alpha=0.4)
+            ax_c.legend(
+                loc="upper center",
+                bbox_to_anchor=(0.5, -0.22),
+                ncol=1,
+                frameon=True,
+                fontsize=8.5,
+            )
+            fig_causal.tight_layout()
             st.pyplot(fig_causal)
 
     # 12. Run Selected AI Engine for Final Verdict & XAI Visualization
@@ -482,14 +492,19 @@ if st.button("🚀 Run Longitudinal Prognosis AI", type="primary"):
         axes[0].set_title(
             f"Tumor Physical Change (Baseline → {final_label})", color="white"
         )
-        plt.colorbar(im0, ax=axes[0], fraction=0.046, pad=0.04)
+        # Visual Fix 2: High-contrast white ticks & outline on dark background
+        cbar0 = plt.colorbar(im0, ax=axes[0], fraction=0.046, pad=0.04)
+        cbar0.ax.yaxis.set_tick_params(color="white", labelcolor="white")
+        cbar0.outline.set_edgecolor("white")
 
         # Panel 2: AI Focus Area (3D Grad-CAM on Real FLAIR MRI)
         axes[1].imshow(mri_slice, cmap="gray")
         masked_cam = np.ma.masked_where(cam_slice < 0.12, cam_slice)
         im1 = axes[1].imshow(masked_cam, cmap="jet", vmin=0, vmax=1, alpha=0.72)
         axes[1].set_title("AI Focus Area (Grad-CAM)", color="white")
-        plt.colorbar(im1, ax=axes[1], fraction=0.046, pad=0.04)
+        cbar1 = plt.colorbar(im1, ax=axes[1], fraction=0.046, pad=0.04)
+        cbar1.ax.yaxis.set_tick_params(color="white", labelcolor="white")
+        cbar1.outline.set_edgecolor("white")
 
         # Panel 3: Full XAI Clinical Overlay (Simultaneous Grad-CAM + Physical Delta Contours)
         axes[2].imshow(mri_slice, cmap="gray")
