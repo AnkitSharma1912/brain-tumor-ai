@@ -26,16 +26,17 @@ st.markdown(
     "and quantify counterfactual treatment effects."
 )
 
-# 2. Define 3D CNN Architecture & 3D Grad-CAM
+# 2. Define 3D CNN Architecture (auto-adapts fc1/fc2 shapes from checkpoint) & 3D Grad-CAM
 class ProgressionCNN3D(nn.Module):
-    def __init__(self):
+    def __init__(self, hidden_dim=64, out_dim=1):
         super(ProgressionCNN3D, self).__init__()
         self.conv1 = nn.Conv3d(1, 8, kernel_size=3, padding=1)
         self.pool1 = nn.MaxPool3d(2)
         self.conv2 = nn.Conv3d(8, 16, kernel_size=3, padding=1)
         self.pool2 = nn.MaxPool3d(2)
-        self.fc1 = nn.Linear(16 * 8 * 8 * 8, 32)
-        self.fc2 = nn.Linear(32, 2)
+        self.fc1 = nn.Linear(16 * 8 * 8 * 8, hidden_dim)
+        self.fc2 = nn.Linear(hidden_dim, out_dim)
+        self.out_dim = out_dim
         self.gradients = None
         self.activations = None
 
@@ -61,18 +62,24 @@ def generate_3d_gradcam(model, input_tensor, target_class):
     input_tensor = input_tensor.clone().detach().requires_grad_(True)
     output = model(input_tensor)
     model.zero_grad()
-    target = output[0][target_class]
+
+    if output.shape[1] == 1:
+        target = output[0, 0] if target_class == 1 else -output[0, 0]
+    else:
+        target = output[0, target_class]
     target.backward()
 
     gradients = model.gradients.detach().cpu().numpy()[0]
     activations = model.activations.detach().cpu().numpy()[0]
     weights = np.mean(gradients, axis=(1, 2, 3))
 
-    cam = np.zeros(activations.shape[1:], dtype=np.float32)
+    cam_raw = np.zeros(activations.shape[1:], dtype=np.float32)
     for i, w in enumerate(weights):
-        cam += w * activations[i]
+        cam_raw += w * activations[i]
 
-    cam = np.maximum(cam, 0)
+    cam = np.maximum(cam_raw, 0)
+    if np.max(cam) == 0:
+        cam = np.abs(cam_raw)
     cam = zoom(cam, (2, 2, 2), order=1)
     if np.max(cam) > 0:
         cam = cam / np.max(cam)
@@ -82,7 +89,6 @@ def generate_3d_gradcam(model, input_tensor, target_class):
 # 3. Load Saved Models Safely using BASE_DIR
 @st.cache_resource
 def load_all_models():
-    # Match actual GitHub filename: tumor_cnn_model.pth (with pinn_cnn3d.pth as backup)
     cnn_candidates = [
         os.path.join(BASE_DIR, "tumor_cnn_model.pth"),
         os.path.join(BASE_DIR, "pinn_cnn3d.pth"),
@@ -93,8 +99,8 @@ def load_all_models():
     scaler_path = os.path.join(BASE_DIR, "pinn_scaler.pkl")
     rf_path = os.path.join(BASE_DIR, "pinn_rf_model.pkl")
 
-    # A. Load Trained 3D CNN Weights
-    cnn_model = ProgressionCNN3D()
+    # A. Load Trained 3D CNN Weights (auto-detect fc1/fc2 dimensions)
+    cnn_model = None
     cnn_loaded = False
     cnn_error = None
     if cnn_path is not None:
@@ -106,16 +112,18 @@ def load_all_models():
             except TypeError:
                 ckpt = torch.load(cnn_path, map_location=torch.device("cpu"))
 
-            if isinstance(ckpt, dict) and "state_dict" in ckpt:
-                cnn_model.load_state_dict(ckpt["state_dict"])
-            elif isinstance(ckpt, dict):
-                cnn_model.load_state_dict(ckpt)
+            if isinstance(ckpt, dict):
+                sd = ckpt["state_dict"] if "state_dict" in ckpt else ckpt
+                hidden_dim = int(sd["fc1.weight"].shape[0]) if "fc1.weight" in sd else 64
+                out_dim = int(sd["fc2.weight"].shape[0]) if "fc2.weight" in sd else 1
+                cnn_model = ProgressionCNN3D(hidden_dim=hidden_dim, out_dim=out_dim)
+                cnn_model.load_state_dict(sd)
             else:
                 cnn_model = ckpt
+            cnn_model.eval()
             cnn_loaded = True
         except Exception as exc:
             cnn_error = str(exc)
-    cnn_model.eval()
 
     # B. Load Scaler & Classical ML Model Safely
     scaler, ml_model = None, None
@@ -129,10 +137,9 @@ def load_all_models():
         try:
             ml_model = joblib.load(rf_path)
         except Exception:
-            # Bypasses scikit-learn pickle mismatch: cinit() takes 4 args (3 given)
             ml_model = None
 
-    # C. Version-safe PINN + Logistic Regression fallback from CSV (no .pkl mismatch)
+    # C. Version-safe PINN + Logistic Regression fallback from CSV
     if (ml_model is None or scaler is None) and os.path.exists(csv_path):
         df_ref = pd.read_csv(csv_path)
         X_ref = df_ref[
@@ -493,10 +500,13 @@ if st.button("Run Longitudinal Progression DSS", type="primary"):
         )
         with torch.no_grad():
             logits = cnn_model(input_tensor)
-            dl_probs = F.softmax(logits, dim=1).numpy()[0]
+            if logits.shape[1] == 1:
+                p_cnn_prog = float(torch.sigmoid(logits)[0, 0].item())
+            else:
+                p_cnn_prog = float(F.softmax(logits, dim=1)[0, 1].item())
 
         # Physics-guided late fusion matching Eq. (4): P_fused = 0.40 * P_CNN + 0.60 * P_PINN
-        p_fused_prog = 0.40 * float(dl_probs[1]) + 0.60 * p_pinn_prog
+        p_fused_prog = 0.40 * p_cnn_prog + 0.60 * p_pinn_prog
         dl_pred = 1 if p_fused_prog >= 0.5 else 0
         dl_conf = (p_fused_prog if dl_pred == 1 else (1.0 - p_fused_prog)) * 100.0
 
