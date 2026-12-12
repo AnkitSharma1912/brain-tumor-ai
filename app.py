@@ -13,6 +13,9 @@ import matplotlib.pyplot as plt
 import os
 import tempfile
 
+# Resolve files relative to app.py (prevents Streamlit Cloud path issues)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
 # 1. Page Configuration
 st.set_page_config(page_title="PINN-Based Brain Tumor DSS", layout="wide")
 st.title("PINN-Based Brain Tumor Longitudinal Decision Support System (DSS)")
@@ -76,49 +79,62 @@ def generate_3d_gradcam(model, input_tensor, target_class):
     return cam
 
 
-# 3. Load Saved Models Safely (Immune to scikit-learn Pickle Version Mismatch)
+# 3. Load Saved Models Safely using BASE_DIR
 @st.cache_resource
 def load_all_models():
-    status_notes = []
+    # Match actual GitHub filename: tumor_cnn_model.pth (with pinn_cnn3d.pth as backup)
+    cnn_candidates = [
+        os.path.join(BASE_DIR, "tumor_cnn_model.pth"),
+        os.path.join(BASE_DIR, "pinn_cnn3d.pth"),
+    ]
+    cnn_path = next((p for p in cnn_candidates if os.path.exists(p)), None)
 
-    # A. Load 3D CNN weights (PyTorch state_dict is version-safe)
+    csv_path = os.path.join(BASE_DIR, "proteas_real_longitudinal_volumes.csv")
+    scaler_path = os.path.join(BASE_DIR, "pinn_scaler.pkl")
+    rf_path = os.path.join(BASE_DIR, "pinn_rf_model.pkl")
+
+    # A. Load Trained 3D CNN Weights
     cnn_model = ProgressionCNN3D()
-    if os.path.exists("pinn_cnn3d.pth"):
+    cnn_loaded = False
+    cnn_error = None
+    if cnn_path is not None:
         try:
-            state_dict = torch.load(
-                "pinn_cnn3d.pth", map_location=torch.device("cpu"), weights_only=True
-            )
-        except TypeError:
-            state_dict = torch.load(
-                "pinn_cnn3d.pth", map_location=torch.device("cpu")
-            )
-        cnn_model.load_state_dict(state_dict)
-    else:
-        status_notes.append("`pinn_cnn3d.pth` not found; using initialized 3D CNN weights.")
+            try:
+                ckpt = torch.load(
+                    cnn_path, map_location=torch.device("cpu"), weights_only=True
+                )
+            except TypeError:
+                ckpt = torch.load(cnn_path, map_location=torch.device("cpu"))
+
+            if isinstance(ckpt, dict) and "state_dict" in ckpt:
+                cnn_model.load_state_dict(ckpt["state_dict"])
+            elif isinstance(ckpt, dict):
+                cnn_model.load_state_dict(ckpt)
+            else:
+                cnn_model = ckpt
+            cnn_loaded = True
+        except Exception as exc:
+            cnn_error = str(exc)
     cnn_model.eval()
 
-    # B. Load Scaler & Classical ML Model safely
-    scaler = None
-    ml_model = None
-
-    if os.path.exists("pinn_scaler.pkl"):
+    # B. Load Scaler & Classical ML Model Safely
+    scaler, ml_model = None, None
+    if os.path.exists(scaler_path):
         try:
-            scaler = joblib.load("pinn_scaler.pkl")
+            scaler = joblib.load(scaler_path)
         except Exception:
             scaler = None
 
-    if os.path.exists("pinn_rf_model.pkl"):
+    if os.path.exists(rf_path):
         try:
-            ml_model = joblib.load("pinn_rf_model.pkl")
+            ml_model = joblib.load(rf_path)
         except Exception:
-            # Bypasses: "cinit() takes exactly 4 positional arguments (3 given)"
+            # Bypasses scikit-learn pickle mismatch: cinit() takes 4 args (3 given)
             ml_model = None
 
-    # C. Version-safe fallback: fit PINN + Logistic Regression from CSV if present
-    if (ml_model is None or scaler is None) and os.path.exists(
-        "proteas_real_longitudinal_volumes.csv"
-    ):
-        df_ref = pd.read_csv("proteas_real_longitudinal_volumes.csv")
+    # C. Version-safe PINN + Logistic Regression fallback from CSV (no .pkl mismatch)
+    if (ml_model is None or scaler is None) and os.path.exists(csv_path):
+        df_ref = pd.read_csv(csv_path)
         X_ref = df_ref[
             ["Baseline_Voxels", "Latest_Voxels", "PINN_Growth_Speed"]
         ].values
@@ -127,20 +143,19 @@ def load_all_models():
         ml_model = LogisticRegression(C=1.0, max_iter=1000).fit(
             scaler.transform(X_ref), y_ref
         )
-        status_notes.append(
-            "Loaded version-safe PINN + Logistic Regression model (bypassed outdated .pkl)."
-        )
-    elif ml_model is None:
-        status_notes.append(
-            "Skipped outdated `.pkl` due to scikit-learn mismatch; using calibrated PINN velocity fallback for Classical ML."
-        )
 
-    return scaler, ml_model, cnn_model, status_notes
+    return scaler, ml_model, cnn_model, cnn_loaded, cnn_path, cnn_error
 
 
-scaler, ml_model, cnn_model, load_notes = load_all_models()
-for note in load_notes:
-    st.info(note)
+scaler, ml_model, cnn_model, cnn_loaded, cnn_path, cnn_error = load_all_models()
+
+if not cnn_loaded:
+    st.error(
+        f"Could not load trained 3D CNN weights (`tumor_cnn_model.pth`). "
+        f"Error: {cnn_error or 'File not found'}. "
+        f"Files in repo folder: {sorted(os.listdir(BASE_DIR))}"
+    )
+    st.stop()
 
 
 # 4. Helper Function to Load 3D NIfTI Array & Voxel Count
